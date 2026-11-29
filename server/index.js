@@ -18,6 +18,7 @@ const { createRoomSync } = require('./roomSync');
 const { createTunnelManager } = require('./tunnelManager');
 const { createHostPairing } = require('./hostPairing');
 const { getIceServers } = require('./webrtcIce');
+const { createLogger } = require('./logger');
 const {
   folderLabelForClient,
   sanitizeMoviesPayload,
@@ -95,18 +96,25 @@ async function startServer(options = {}) {
 
   const mediaScanner = createMediaScanner({ rootDir });
   const hostToken = mediaScanner.getHostToken();
+  const logger = createLogger({ maxEntries: 400, secrets: [hostToken] });
   const subtitleService = createSubtitleService({ rootDir, mediaScanner });
   const hlsManager = createHlsManager({
     rootDir,
     ffmpegPath: mediaScanner.binaries.ffmpegPath,
-    hlsBasePath: ENDPOINTS.HLS_BASE
+    hlsBasePath: ENDPOINTS.HLS_BASE,
+    logger
   });
 
   await mediaScanner.scanMovies();
+  logger.info('server', 'Servidor PaeStream inicializando...', {
+    moviesFound: mediaScanner.getMovies().length
+  });
 
   const app = express();
   const httpServer = http.createServer(app);
   const io = new SocketIOServer(httpServer, {
+    pingInterval: 15_000,
+    pingTimeout: 15_000,
     cors: {
       origin: '*',
       methods: ['GET', 'POST']
@@ -119,7 +127,8 @@ async function startServer(options = {}) {
     io,
     mediaScanner,
     hlsManager,
-    getHostToken: () => hostToken
+    getHostToken: () => hostToken,
+    logger
   });
 
   const redeemRateLimiter = (() => {
@@ -236,6 +245,7 @@ async function startServer(options = {}) {
       return res.status(403).json({ error: 'Acesso negado ao pareamento do Host.' });
     }
     const pairing = hostPairing.createCode();
+    logger.info('server', 'Código de pareamento Host Mobile gerado.');
     return res.json({
       ok: true,
       code: pairing.code,
@@ -246,15 +256,28 @@ async function startServer(options = {}) {
   app.post(ENDPOINTS.HOST_REDEEM_PAIRING, (req, res) => {
     const clientKey = getClientIp(req);
     if (!redeemRateLimiter(clientKey)) {
+      logger.warn('server', 'Rate limit atingido no pareamento Host Mobile.');
       return res.status(429).json({ error: 'Muitas tentativas de pareamento. Aguarde um minuto.' });
     }
     try {
       const { code } = req.body || {};
       const redeemed = hostPairing.redeemCode(code);
+      logger.info('server', 'Pareamento Host Mobile concluído com sucesso.');
       return res.json({ ok: true, hostToken: redeemed.hostToken });
     } catch (err) {
+      logger.warn('server', `Falha no pareamento Host Mobile: ${err.message}`);
       return res.status(err.statusCode || 500).json({ error: err.message });
     }
+  });
+
+  app.get(ENDPOINTS.HOST_LOGS, requireHostToken, (req, res) => {
+    const limit = Number(req.query.limit) || 250;
+    const category = typeof req.query.category === 'string' ? req.query.category : undefined;
+    const level = typeof req.query.level === 'string' ? req.query.level : undefined;
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      entries: logger.getEntries({ limit, category, level })
+    });
   });
 
   app.get(`${ENDPOINTS.SUBTITLE_BASE}/:subtitleFile`, async (req, res) => {
@@ -305,12 +328,14 @@ async function startServer(options = {}) {
 
   const addressInfo = httpServer.address();
   const actualPort = typeof addressInfo === 'object' && addressInfo ? addressInfo.port : port;
+  logger.info('server', `Servidor HTTP/Socket.io escutando na porta ${actualPort}.`, { port: actualPort });
 
   const tunnelManager = createTunnelManager({
     rootDir,
     port: actualPort,
     enabled: enableTunnel,
-    createHostPairingCode: () => hostPairing.getOrCreateLiveCode()
+    createHostPairingCode: () => hostPairing.getOrCreateLiveCode(),
+    logger
   });
 
   app.get(ENDPOINTS.TUNNEL, (req, res) => {
@@ -319,14 +344,23 @@ async function startServer(options = {}) {
 
   app.get(ENDPOINTS.WEBRTC_ICE, async (req, res) => {
     try {
-      const ice = await getIceServers();
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const ice = await getIceServers({ forceRefresh, logger });
+      logger.info('ice', `ICE entregue ao cliente (${ice.source}, hasTurn=${ice.hasTurn})`, {
+        source: ice.source,
+        hasTurn: ice.hasTurn,
+        count: Array.isArray(ice.iceServers) ? ice.iceServers.length : 0,
+        forceRefresh
+      });
       res.setHeader('Cache-Control', 'no-store');
       return res.json({
         iceServers: ice.iceServers,
         hasTurn: ice.hasTurn,
-        source: ice.source
+        source: ice.source,
+        ttlMs: ice.ttlMs
       });
     } catch (err) {
+      logger.error('ice', `Erro ao montar iceServers: ${err.message}`);
       return res.status(500).json({ error: err.message || 'Falha ao montar iceServers.' });
     }
   });
@@ -342,6 +376,8 @@ async function startServer(options = {}) {
   await tunnelManager.start();
 
   async function close() {
+    logger.info('server', 'Encerrando servidor PaeStream...');
+    roomSync.dispose();
     await tunnelManager.stop();
     await hlsManager.shutdown();
     await new Promise((resolve) => io.close(() => resolve()));
@@ -354,6 +390,7 @@ async function startServer(options = {}) {
     io,
     port: actualPort,
     hostToken,
+    logger,
     mediaScanner,
     hlsManager,
     subtitleService,

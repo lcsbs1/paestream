@@ -21,6 +21,8 @@
     connectionPill: document.getElementById('connectionPill'),
     connectionLabel: document.getElementById('connectionLabel'),
     openLibraryBtn: document.getElementById('openLibraryBtn'),
+    openLogsBtn: document.getElementById('openLogsBtn'),
+    logsAlertDot: document.getElementById('logsAlertDot'),
     openInviteBtn: document.getElementById('openInviteBtn'),
 
     theaterMain: document.getElementById('theaterMain'),
@@ -109,6 +111,16 @@
     hostMobileUrlInput: document.getElementById('hostMobileUrlInput'),
     copyHostUrlBtn: document.getElementById('copyHostUrlBtn'),
 
+    logsModal: document.getElementById('logsModal'),
+    closeLogsBtn: document.getElementById('closeLogsBtn'),
+    refreshLogsBtn: document.getElementById('refreshLogsBtn'),
+    copyLogsBtn: document.getElementById('copyLogsBtn'),
+    clearLogsBtn: document.getElementById('clearLogsBtn'),
+    logsDiagBar: document.getElementById('logsDiagBar'),
+    logsFilterBar: document.getElementById('logsFilterBar'),
+    logsAutoScrollToggle: document.getElementById('logsAutoScrollToggle'),
+    logsList: document.getElementById('logsList'),
+
     toastContainer: document.getElementById('toastContainer')
   };
 
@@ -121,6 +133,10 @@
   let latestRoomState = null;
   let hostHeartbeatTimer = null;
   let invitePollTimer = null;
+  let logsDiagTimer = null;
+  let hostLogEntries = [];
+  let hostLogIds = new Set();
+  let activeLogFilter = 'all';
   let lastAudioSignature = '';
   let lastSubtitleSignature = '';
   let lastKnownPlaying = null;
@@ -316,6 +332,7 @@
 
     const hostBars = [
       dom.openLibraryBtn,
+      dom.openLogsBtn,
       dom.openInviteBtn,
       dom.emptyChooseMovieBtn,
       dom.hostControls
@@ -644,6 +661,181 @@
       clearInterval(invitePollTimer);
       invitePollTimer = null;
     }
+    if (modalEl === dom.logsModal) {
+      clearInterval(logsDiagTimer);
+      logsDiagTimer = null;
+    }
+  }
+
+  function formatLogTime(iso) {
+    try {
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return '--:--:--';
+      return d.toLocaleTimeString('pt-BR', { hour12: false });
+    } catch (_err) {
+      return '--:--:--';
+    }
+  }
+
+  function matchesLogFilter(entry, filter) {
+    if (!entry) return false;
+    if (filter === 'all') return true;
+    if (filter === 'issues') return entry.level === 'warn' || entry.level === 'error';
+    return entry.category === filter;
+  }
+
+  function addHostLogEntry(entry) {
+    if (!entry || typeof entry !== 'object') return false;
+    if (entry.id !== undefined && hostLogIds.has(entry.id)) return false;
+    if (entry.id !== undefined) hostLogIds.add(entry.id);
+    hostLogEntries.push(entry);
+    if (hostLogEntries.length > 500) {
+      const removed = hostLogEntries.splice(0, hostLogEntries.length - 500);
+      removed.forEach((r) => {
+        if (r && r.id !== undefined) hostLogIds.delete(r.id);
+      });
+    }
+    return true;
+  }
+
+  function renderHostLogs() {
+    if (role !== 'host' || !dom.logsList) return;
+    const filtered = hostLogEntries.filter((e) => matchesLogFilter(e, activeLogFilter));
+    dom.logsList.innerHTML = '';
+
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'logs-empty';
+      empty.textContent = 'Nenhum evento registrado neste filtro ainda.';
+      dom.logsList.appendChild(empty);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const entry of filtered) {
+      const row = document.createElement('div');
+      row.className = `log-row level-${entry.level || 'info'}`;
+
+      const timeEl = document.createElement('span');
+      timeEl.className = 'log-time';
+      timeEl.textContent = formatLogTime(entry.ts);
+
+      const levelEl = document.createElement('span');
+      levelEl.className = 'log-level';
+      levelEl.textContent = (entry.level || 'info').toUpperCase();
+
+      const catEl = document.createElement('span');
+      catEl.className = 'log-cat';
+      catEl.textContent = entry.category || 'server';
+
+      const msgWrap = document.createElement('div');
+      msgWrap.className = 'log-msg';
+      msgWrap.textContent = entry.message || '';
+
+      if (entry.meta && typeof entry.meta === 'object' && Object.keys(entry.meta).length > 0) {
+        const metaEl = document.createElement('span');
+        metaEl.className = 'log-meta';
+        try {
+          metaEl.textContent = JSON.stringify(entry.meta);
+        } catch (_e) {
+          metaEl.textContent = '';
+        }
+        msgWrap.appendChild(metaEl);
+      }
+
+      row.appendChild(timeEl);
+      row.appendChild(levelEl);
+      row.appendChild(catEl);
+      row.appendChild(msgWrap);
+      frag.appendChild(row);
+    }
+
+    dom.logsList.appendChild(frag);
+    if (!dom.logsAutoScrollToggle || dom.logsAutoScrollToggle.checked) {
+      dom.logsList.scrollTop = dom.logsList.scrollHeight;
+    }
+  }
+
+  async function renderHostLogsDiagBar() {
+    if (role !== 'host' || !dom.logsDiagBar || !comms.getDiagnostics) return;
+    const diag = await comms.getDiagnostics();
+    dom.logsDiagBar.innerHTML = '';
+
+    const addChip = (label, tone = '') => {
+      const span = document.createElement('span');
+      span.className = `logs-diag-chip${tone ? ` is-${tone}` : ''}`;
+      span.textContent = label;
+      dom.logsDiagBar.appendChild(span);
+    };
+
+    const connTone =
+      diag.connectionState === 'connected'
+        ? 'ok'
+        : diag.connectionState === 'failed'
+          ? 'error'
+          : diag.connectionState === 'disconnected'
+            ? 'warn'
+            : '';
+    addChip(`P2P: ${diag.connectionState} / ICE: ${diag.iceConnectionState}`, connTone);
+    addChip(
+      `TURN: ${diag.hasTurnRelay ? `ativo (${diag.rtcConfigSource})` : 'INATIVO (só STUN)'}`,
+      diag.hasTurnRelay ? 'ok' : 'warn'
+    );
+    addChip(
+      `Rota: ${diag.activeRouteType === 'relay' ? 'TURN relay' : diag.activeRouteType}`,
+      diag.activeRouteType === 'relay' ? 'ok' : ''
+    );
+    addChip(
+      `Áudio TX/RX: ${(diag.audioBytesSent / 1024).toFixed(1)} KB / ${(diag.audioBytesReceived / 1024).toFixed(1)} KB`
+    );
+    if (diag.rttMs !== null) {
+      addChip(`RTT: ${diag.rttMs} ms`, diag.rttMs > 250 ? 'warn' : 'ok');
+    }
+    if (diag.audioPacketsLost > 0) {
+      addChip(`Pacotes perdidos: ${diag.audioPacketsLost}`, 'warn');
+    }
+    if (diag.audioPlaybackBlocked) {
+      addChip('Autoplay bloqueado!', 'error');
+    }
+  }
+
+  async function loadHostLogs() {
+    if (role !== 'host') return;
+    try {
+      const data = await hostFetch(`${ENDPOINTS.HOST_LOGS}?limit=300`, { cache: 'no-store' });
+      const entries = Array.isArray(data && data.entries) ? data.entries : [];
+      for (const entry of entries) {
+        addHostLogEntry(entry);
+      }
+      hostLogEntries.sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0));
+      renderHostLogs();
+    } catch (err) {
+      showToast(err.message || 'Erro ao carregar logs do servidor.', true);
+    }
+  }
+
+  async function copyHostLogsToClipboard() {
+    if (role !== 'host') return;
+    const diag = comms.getDiagnostics ? await comms.getDiagnostics() : null;
+    const filtered = hostLogEntries.filter((e) => matchesLogFilter(e, activeLogFilter));
+    const lines = [];
+    if (diag) {
+      lines.push(`=== PaeStream Diagnóstico WebRTC (${new Date().toISOString()}) ===`);
+      lines.push(JSON.stringify(diag));
+      lines.push('');
+    }
+    lines.push(`=== Logs (${activeLogFilter}, ${filtered.length} itens) ===`);
+    for (const e of filtered) {
+      const metaPart = e.meta ? ` ${JSON.stringify(e.meta)}` : '';
+      lines.push(`[${e.ts}] [${(e.level || 'info').toUpperCase()}] [${e.category || 'server'}] ${e.message}${metaPart}`);
+    }
+    const text = lines.join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('Logs copiados para a área de transferência!');
+    } catch (_err) {
+      showToast('Não foi possível copiar os logs automaticamente.', true);
+    }
   }
 
   async function copyInputValue(inputEl, label) {
@@ -696,7 +888,7 @@
         if (ack.role && ack.role !== role) {
           lockGuestMode();
         }
-        comms.setSessionIdentity(role, displayName);
+        comms.setSessionIdentity(role, displayName, ack.socketId);
         if (ack.state) {
           player.applyRoomState(ack.state);
           renderRoomStateUi(ack.state);
@@ -726,6 +918,7 @@
       if (dom.connectionLabel) {
         dom.connectionLabel.textContent = 'Reconectando...';
       }
+      comms.handleSocketDisconnect?.();
     });
 
     socket.on(SOCKET_EVENTS.ROOM_STATE, (state) => {
@@ -764,9 +957,24 @@
     });
 
     socket.on(SOCKET_EVENTS.WEBRTC_SIGNAL, (signal) => {
+      if (!joined) return;
       Promise.resolve(comms.handleWebRtcSignal(signal)).catch((err) => {
         console.warn('[PaeStream] WebRTC signal error:', err);
       });
+    });
+
+    socket.on(SOCKET_EVENTS.HOST_LOG, (entry) => {
+      if (role !== 'host' || !joined) return;
+      if (!addHostLogEntry(entry)) return;
+      const isLogsOpen = Boolean(dom.logsModal && !dom.logsModal.hidden);
+      if (isLogsOpen) {
+        renderHostLogs();
+      } else if (dom.logsAlertDot && (entry.level === 'warn' || entry.level === 'error')) {
+        dom.logsAlertDot.hidden = false;
+        if (entry.level === 'error') {
+          dom.logsAlertDot.classList.add('is-error');
+        }
+      }
     });
   }
 
@@ -837,8 +1045,41 @@
     dom.copyGuestUrlBtn?.addEventListener('click', () => copyInputValue(dom.guestUrlInput, 'Link do Convidado'));
     dom.copyHostUrlBtn?.addEventListener('click', () => copyInputValue(dom.hostMobileUrlInput, 'Link Host Mobile'));
 
+    dom.openLogsBtn?.addEventListener('click', () => {
+      openModal(dom.logsModal);
+      if (dom.logsAlertDot) {
+        dom.logsAlertDot.hidden = true;
+        dom.logsAlertDot.classList.remove('is-error');
+      }
+      loadHostLogs();
+      renderHostLogsDiagBar();
+      clearInterval(logsDiagTimer);
+      logsDiagTimer = setInterval(renderHostLogsDiagBar, 2000);
+    });
+
+    dom.closeLogsBtn?.addEventListener('click', () => closeModal(dom.logsModal));
+    dom.refreshLogsBtn?.addEventListener('click', () => {
+      loadHostLogs();
+      renderHostLogsDiagBar();
+    });
+    dom.copyLogsBtn?.addEventListener('click', () => copyHostLogsToClipboard());
+    dom.clearLogsBtn?.addEventListener('click', () => {
+      hostLogEntries = [];
+      hostLogIds.clear();
+      renderHostLogs();
+    });
+    dom.logsFilterBar?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-filter]');
+      if (!btn) return;
+      activeLogFilter = btn.dataset.filter || 'all';
+      dom.logsFilterBar.querySelectorAll('.logs-filter-btn').forEach((el) => {
+        el.classList.toggle('is-active', el === btn);
+      });
+      renderHostLogs();
+    });
+
     // Modal backdrop & Escape close
-    [dom.libraryModal, dom.inviteModal].forEach((modal) => {
+    [dom.libraryModal, dom.inviteModal, dom.logsModal].forEach((modal) => {
       modal?.addEventListener('click', (e) => {
         if (e.target === modal) closeModal(modal);
       });
@@ -942,6 +1183,7 @@
       if (e.key === 'Escape') {
         closeModal(dom.libraryModal);
         closeModal(dom.inviteModal);
+        closeModal(dom.logsModal);
         return;
       }
 

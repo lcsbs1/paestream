@@ -12,6 +12,7 @@ const { resolveFfmpegBinaries } = require('../server/mediaScanner');
 const { decodeTextBuffer, normalizeToVtt, shiftVtt } = require('../server/subtitleService');
 const { startServer, getClientIp } = require('../server/index');
 const { folderLabelForClient } = require('../server/publicData');
+const { hasTurnServer } = require('../server/webrtcIce');
 
 const execFileAsync = promisify(execFile);
 
@@ -180,7 +181,12 @@ async function runTests() {
     assert(/const remoteLiveVideo\s*=/.test(commsJs), 'remoteLiveVideo deve estar declarado em updateCallUi');
     assert(playerJs.includes('visibilitychange') && playerJs.includes('reloadCurrentStream'), 'player.js deve recuperar o vídeo ao voltar do segundo plano');
     assert(!playerJs.includes('isHudControlFocused'), 'HUD não pode mais ficar preso por foco de clique');
-    console.log('[verify] OK: Interface sem modo WhatsApp, termo "Convidado", câmera redimensionável e recuperação mobile.');
+    assert(/closePeerConnection\(/.test(commsJs.replace(/function closePeerConnection\(/, '')), 'closePeerConnection deve ser efetivamente chamada em comms.js');
+    assert(commsJs.includes('iceRestart') && commsJs.includes('request-ice-restart'), 'comms.js deve implementar recuperação ICE restart');
+    assert(appJs.includes('SOCKET_EVENTS.WEBRTC_SIGNAL') && /WEBRTC_SIGNAL[\s\S]{0,120}if \(!joined\) return;/.test(appJs), 'app.js deve ignorar WEBRTC_SIGNAL antes do room:join');
+    assert(indexHtml.includes('id="openLogsBtn"') && indexHtml.includes('id="logsModal"'), 'index.html deve incluir botão e modal de Logs do Host');
+    assert(/id="logsModal"[^>]*host-only/.test(indexHtml), 'logsModal deve ser estritamente host-only');
+    console.log('[verify] OK: Interface sem modo WhatsApp, termo "Convidado", câmera redimensionável, recuperação WebRTC e painel Logs host-only.');
 
     // 1. Test host bootstrap & security gates
     const bootRes = await fetch(`${baseUrl}${ENDPOINTS.HOST_BOOTSTRAP}`);
@@ -283,13 +289,33 @@ async function runTests() {
     assert.strictEqual(redeemAgain.status, 403, 'Código de pareamento deve ser single-use');
     console.log('[verify] OK: Segurança de Bootstrap, pairing cache e rotas POST /api/host/*.');
 
+    assert.strictEqual(hasTurnServer([{ urls: 'stun:stun.l.google.com:19302' }]), false, 'hasTurnServer deve retornar false para apenas STUN');
+    assert.strictEqual(hasTurnServer([{ urls: ['stun:a.example', 'turns:relay.example:443?transport=tcp'] }]), true, 'hasTurnServer deve detectar turns: em array urls');
+
     const iceRes = await fetch(`${baseUrl}${ENDPOINTS.WEBRTC_ICE}`);
     assert.strictEqual(iceRes.status, 200, 'GET /api/webrtc-ice deve retornar 200');
     const iceJson = await iceRes.json();
     assert(Array.isArray(iceJson.iceServers) && iceJson.iceServers.length > 0, 'iceServers deve ser array não vazio');
     assert.strictEqual(typeof iceJson.hasTurn, 'boolean', 'hasTurn deve ser boolean');
     assert(iceJson.source, 'source deve estar presente');
-    console.log(`[verify] OK: GET /api/webrtc-ice (source=${iceJson.source}, hasTurn=${iceJson.hasTurn}).`);
+    assert(typeof iceJson.ttlMs === 'number' && iceJson.ttlMs > 0, 'ttlMs deve ser número positivo');
+
+    const iceRefreshRes = await fetch(`${baseUrl}${ENDPOINTS.WEBRTC_ICE}?refresh=1`);
+    assert.strictEqual(iceRefreshRes.status, 200, 'GET /api/webrtc-ice?refresh=1 deve retornar 200');
+    console.log(`[verify] OK: GET /api/webrtc-ice (source=${iceJson.source}, hasTurn=${iceJson.hasTurn}, ttlMs=${iceJson.ttlMs}).`);
+
+    // 1b. Host logs endpoint security & secret redaction
+    const unauthLogs = await fetch(`${baseUrl}${ENDPOINTS.HOST_LOGS}`);
+    assert.strictEqual(unauthLogs.status, 403, 'GET /api/host/logs sem token deve retornar 403');
+    server.logger.info('server', `Teste de sanitização token=${server.hostToken}`, { hostToken: server.hostToken });
+    const hostLogsRes = await fetch(`${baseUrl}${ENDPOINTS.HOST_LOGS}`, {
+      headers: { 'x-host-token': server.hostToken }
+    });
+    assert.strictEqual(hostLogsRes.status, 200, 'GET /api/host/logs com token deve retornar 200');
+    const hostLogsJson = await hostLogsRes.json();
+    assert(Array.isArray(hostLogsJson.entries) && hostLogsJson.entries.length > 0, 'GET /api/host/logs deve retornar entries');
+    assert(!JSON.stringify(hostLogsJson).includes(server.hostToken), 'Logs do Host nunca podem vazar hostToken');
+    console.log(`[verify] OK: GET /api/host/logs protegido (403/200) e com redação de segredos (${hostLogsJson.entries.length} logs).`);
 
     // 2. Test GET /api/movies (host-only, no absolute paths)
     const unauthMovies = await fetch(`${baseUrl}${ENDPOINTS.MOVIES}`);
@@ -417,13 +443,15 @@ async function runTests() {
     const guestSocket = ioClient(baseUrl, { transports: ['websocket'] });
     const spoofSocket = ioClient(baseUrl, { transports: ['websocket'] });
     const hostSocket = ioClient(baseUrl, { transports: ['websocket'] });
+    const hostMobileSocket = ioClient(baseUrl, { transports: ['websocket'] });
     const straySocket = ioClient(baseUrl, { transports: ['websocket'] });
-    sockets.push(guestSocket, spoofSocket, hostSocket, straySocket);
+    sockets.push(guestSocket, spoofSocket, hostSocket, hostMobileSocket, straySocket);
 
     await Promise.all([
       waitForEvent(guestSocket, 'connect'),
       waitForEvent(spoofSocket, 'connect'),
       waitForEvent(hostSocket, 'connect'),
+      waitForEvent(hostMobileSocket, 'connect'),
       waitForEvent(straySocket, 'connect')
     ]);
 
@@ -464,8 +492,16 @@ async function runTests() {
       displayName: 'Lucas'
     });
     assert.strictEqual(hostJoin.role, 'host');
+    assert.strictEqual(hostJoin.socketId, hostSocket.id, 'room:join ack deve incluir socketId');
     assert.strictEqual(hostJoin.state.hostConnected, true);
     assert.strictEqual(hostJoin.state.guestConnected, true);
+
+    const hostMobileJoin = await emitWithAck(hostMobileSocket, SOCKET_EVENTS.ROOM_JOIN, {
+      role: 'host',
+      hostToken: server.hostToken,
+      displayName: 'Lucas Mobile'
+    });
+    assert.strictEqual(hostMobileJoin.role, 'host');
 
     // Guest tries unauthorized host:command & host:time-update -> MUST fail
     const forbiddenErrPromise = waitForEvent(
@@ -580,19 +616,57 @@ async function runTests() {
     hostSocket.emit(SOCKET_EVENTS.HOST_TIME_UPDATE, { currentTime: 3.2, isPlaying: false });
     await pulsePromise;
 
-    // WebRTC signal relay
+    // WebRTC signal relay, isolation (no Host-to-Host or unjoined leak) & targeted delivery
+    let hostMobileGotHostSignal = false;
+    let strayGotHostSignal = false;
+    let spoofGotTargetedSignal = false;
+    hostMobileSocket.once(SOCKET_EVENTS.WEBRTC_SIGNAL, () => {
+      hostMobileGotHostSignal = true;
+    });
+    straySocket.once(SOCKET_EVENTS.WEBRTC_SIGNAL, () => {
+      strayGotHostSignal = true;
+    });
+    spoofSocket.once(SOCKET_EVENTS.WEBRTC_SIGNAL, () => {
+      spoofGotTargetedSignal = true;
+    });
+
     const webrtcPromise = waitForEvent(
       guestSocket,
       SOCKET_EVENTS.WEBRTC_SIGNAL,
-      (sig) => sig.type === 'offer' && sig.fromRole === 'host'
+      (sig) => sig.type === 'offer' && sig.fromRole === 'host' && sig.fromSocketId === hostSocket.id
     );
     hostSocket.emit(SOCKET_EVENTS.WEBRTC_SIGNAL, {
       type: 'offer',
+      targetSocketId: guestSocket.id,
       payload: { sdp: 'fake-sdp' }
     });
     await webrtcPromise;
+    await sleep(250);
+    assert.strictEqual(hostMobileGotHostSignal, false, 'Host Mobile não pode receber WEBRTC_SIGNAL do Host PC');
+    assert.strictEqual(strayGotHostSignal, false, 'Socket não-joined não pode receber WEBRTC_SIGNAL');
+    assert.strictEqual(spoofGotTargetedSignal, false, 'Sinal com targetSocketId não pode ir para outro guest');
 
-    console.log('[verify] OK: Todos os comandos Socket.io (play, pause, seek, set-audio, set-subtitle, sync:pulse, WebRTC) validados.');
+    // WebRTC telemetry -> live host:log stream (host-only, never leaked to guest)
+    let guestGotHostLog = false;
+    guestSocket.once(SOCKET_EVENTS.HOST_LOG, () => {
+      guestGotHostLog = true;
+    });
+    const hostLogPromise = waitForEvent(
+      hostSocket,
+      SOCKET_EVENTS.HOST_LOG,
+      (entry) => entry && entry.category === 'webrtc' && String(entry.message || '').includes('rota TURN')
+    );
+    guestSocket.emit(SOCKET_EVENTS.WEBRTC_TELEMETRY, {
+      event: 'connected-route',
+      level: 'info',
+      detail: 'Voz conectada via rota TURN (relay)',
+      meta: { route: 'relay' }
+    });
+    await hostLogPromise;
+    await sleep(200);
+    assert.strictEqual(guestGotHostLog, false, 'Convidado nunca pode receber eventos host:log');
+
+    console.log('[verify] OK: Comandos Socket.io, isolamento/roteamento WebRTC e streaming host:log validados.');
     console.log('✅ TODOS OS TESTES DO PAESTREAM PASSARAM COM 100% DE SUCESSO!');
   } finally {
     for (const sock of sockets) {

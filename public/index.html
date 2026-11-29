@@ -159,6 +159,15 @@
                   <span>Filmes</span>
                 </button>
 
+                <button id="openLogsBtn" type="button" class="btn-hud host-only" hidden title="Logs e diagnóstico do servidor e voz">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="4 17 10 11 4 5"></polyline>
+                    <line x1="12" y1="19" x2="20" y2="19"></line>
+                  </svg>
+                  <span>Logs</span>
+                  <span id="logsAlertDot" class="logs-alert-dot" hidden aria-hidden="true"></span>
+                </button>
+
                 <button id="openInviteBtn" type="button" class="btn-amber host-only" hidden>
                   <span>Convidar</span>
                 </button>
@@ -423,6 +432,44 @@
           </div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- HOST MODAL: Live Server & WebRTC Logs -->
+  <div id="logsModal" class="modal-backdrop host-only" hidden role="dialog" aria-modal="true" aria-labelledby="logsModalTitle">
+    <div class="modal-panel modal-logs">
+      <div class="modal-header">
+        <h3 id="logsModalTitle" class="modal-title">Logs do Host & Diagnóstico P2P</h3>
+        <div class="modal-header-actions">
+          <button id="copyLogsBtn" type="button" class="btn-surface btn-sm">Copiar</button>
+          <button id="refreshLogsBtn" type="button" class="btn-surface btn-sm">Atualizar</button>
+          <button id="clearLogsBtn" type="button" class="btn-surface btn-sm">Limpar</button>
+          <button id="closeLogsBtn" type="button" class="btn-icon-close" aria-label="Fechar logs">✕</button>
+        </div>
+      </div>
+
+      <div id="logsDiagBar" class="logs-diag-bar" aria-live="polite">
+        <span class="logs-diag-chip">Carregando diagnóstico WebRTC...</span>
+      </div>
+
+      <div class="logs-toolbar">
+        <div id="logsFilterBar" class="logs-filter-bar" role="tablist" aria-label="Filtrar logs por categoria">
+          <button type="button" class="logs-filter-btn is-active" data-filter="all">Todos</button>
+          <button type="button" class="logs-filter-btn" data-filter="webrtc">Voz/WebRTC</button>
+          <button type="button" class="logs-filter-btn" data-filter="ice">ICE/TURN</button>
+          <button type="button" class="logs-filter-btn" data-filter="room">Sala</button>
+          <button type="button" class="logs-filter-btn" data-filter="hls">HLS</button>
+          <button type="button" class="logs-filter-btn" data-filter="tunnel">Túnel</button>
+          <button type="button" class="logs-filter-btn" data-filter="server">Servidor</button>
+          <button type="button" class="logs-filter-btn" data-filter="issues">Alertas/Erros</button>
+        </div>
+        <label class="logs-autoscroll-label" for="logsAutoScrollToggle">
+          <input id="logsAutoScrollToggle" type="checkbox" checked>
+          <span>Auto-rolagem</span>
+        </label>
+      </div>
+
+      <div id="logsList" class="logs-list" role="log" aria-live="polite"></div>
     </div>
   </div>
 

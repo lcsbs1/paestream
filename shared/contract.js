@@ -24,7 +24,8 @@
    * - GET  `${ENDPOINTS.SUBTITLE_BASE}/${subtitleId}.vtt?offset=${sec}` -> text/vtt
    * - GET  ENDPOINTS.TUNNEL -> { publicUrl: string|null, lanUrl: string, guestUrl: string, qrCodeDataUrl: string|null, status: string }
    * - GET  ENDPOINTS.HOST_TUNNEL -> (x-host-token or localhost) { ...publicTunnel, hostMobileUrl: string, hostQrCodeDataUrl: string|null }
-   * - GET  ENDPOINTS.WEBRTC_ICE -> { iceServers: RTCIceServer[], hasTurn: boolean, source: string }
+   * - GET  ENDPOINTS.HOST_LOGS -> (x-host-token) { entries: HostLogEntry[] }
+   * - GET  ENDPOINTS.WEBRTC_ICE -> { iceServers: RTCIceServer[], hasTurn: boolean, source: string, ttlMs: number }
    * - GET  `${ENDPOINTS.HLS_BASE}/${sessionId}/playlist.m3u8` -> application/vnd.apple.mpegurl
    */
   const ENDPOINTS = Object.freeze({
@@ -36,6 +37,7 @@
     HOST_PAIRING: '/api/host/pairing',
     HOST_REDEEM_PAIRING: '/api/host/redeem-pairing',
     HOST_TUNNEL: '/api/host/tunnel',
+    HOST_LOGS: '/api/host/logs',
     SUBTITLE_BASE: '/api/subtitles',
     TUNNEL: '/api/tunnel',
     WEBRTC_ICE: '/api/webrtc-ice',
@@ -51,7 +53,9 @@
    * - HOST_TIME_UPDATE: { currentTime: number, isPlaying: boolean }
    * - SYNC_PULSE:       { hostTime: number, isPlaying: boolean, streamEpoch: number, baseOffset: number, serverTimestamp: number }
    * - HOST_ERROR:       { code: string, message: string }
-   * - WEBRTC_SIGNAL:    { type: 'offer' | 'answer' | 'candidate' | 'call-state', payload: any, fromRole?: 'host' | 'guest' }
+   * - HOST_LOG:         { id: number, ts: string, level: 'info'|'warn'|'error', category: string, message: string, meta?: object }
+   * - WEBRTC_SIGNAL:    { type: 'offer' | 'answer' | 'candidate' | 'call-state' | 'request-ice-restart', payload: any, targetSocketId?: string, fromRole?: 'host' | 'guest', fromSocketId?: string }
+   * - WEBRTC_TELEMETRY: { event: string, level?: 'info'|'warn'|'error', detail?: string, meta?: object }
    */
   const SOCKET_EVENTS = Object.freeze({
     ROOM_JOIN: 'room:join',
@@ -60,7 +64,9 @@
     HOST_TIME_UPDATE: 'host:time-update',
     SYNC_PULSE: 'sync:pulse',
     HOST_ERROR: 'host:error',
-    WEBRTC_SIGNAL: 'webrtc:signal'
+    HOST_LOG: 'host:log',
+    WEBRTC_SIGNAL: 'webrtc:signal',
+    WEBRTC_TELEMETRY: 'webrtc:telemetry'
   });
 
   return Object.freeze({

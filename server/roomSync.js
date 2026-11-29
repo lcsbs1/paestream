@@ -13,7 +13,7 @@ function buildSubtitleUrl(subtitleId, baseOffset) {
 
 function createRateLimiter({ windowMs, max }) {
   const hits = new Map();
-  return (key) => {
+  const allow = (key) => {
     const now = Date.now();
     let entry = hits.get(key);
     if (!entry || now - entry.start >= windowMs) {
@@ -23,11 +23,26 @@ function createRateLimiter({ windowMs, max }) {
     entry.count += 1;
     return entry.count <= max;
   };
+  allow.delete = (key) => {
+    hits.delete(key);
+  };
+  return allow;
 }
 
-function createRoomSync({ io, mediaScanner, hlsManager, getHostToken }) {
+function extractCandidateType(candidatePayload) {
+  const candStr =
+    candidatePayload && typeof candidatePayload.candidate === 'string'
+      ? candidatePayload.candidate
+      : '';
+  const match = /\btyp\s+(host|srflx|prflx|relay)\b/i.exec(candStr);
+  return match ? match[1].toLowerCase() : null;
+}
+
+function createRoomSync({ io, mediaScanner, hlsManager, getHostToken, logger }) {
   // Offer/answer + trickle ICE + renegotiation can exceed ~100 msgs/min easily.
   const allowWebrtc = createRateLimiter({ windowMs: 60_000, max: 600 });
+  const allowTelemetry = createRateLimiter({ windowMs: 60_000, max: 120 });
+  const seenCandidateTypes = new Map(); // socketId -> Set<string>
   const state = {
     movieId: null,
     movieTitle: '',
@@ -166,6 +181,13 @@ function createRoomSync({ io, mediaScanner, hlsManager, getHostToken }) {
     state.subtitleUrl = buildSubtitleUrl(chosenSubId, hlsInfo.baseOffset);
     state.updatedAt = Date.now();
 
+    logger?.info('room', `Filme selecionado: ${movie.title || movie.filename}`, {
+      streamEpoch: hlsInfo.streamEpoch,
+      baseOffset: hlsInfo.baseOffset,
+      audioIndex: hlsInfo.selectedAudioIndex,
+      hasSubtitle: Boolean(chosenSubId)
+    });
+
     emitRoomState();
     return getPublicState();
   }
@@ -291,6 +313,16 @@ function createRoomSync({ io, mediaScanner, hlsManager, getHostToken }) {
     return Boolean(socket.data && socket.data.isHost === true && socket.data.role === 'host');
   }
 
+  function emitHostLog(entry) {
+    for (const [, sock] of io.sockets.sockets) {
+      if (isSocketHost(sock)) {
+        sock.emit(SOCKET_EVENTS.HOST_LOG, entry);
+      }
+    }
+  }
+
+  const unsubscribeLogger = logger ? logger.subscribe(emitHostLog) : () => {};
+
   function rejectGuestCommand(socket, ack, code, message) {
     socket.emit(SOCKET_EVENTS.HOST_ERROR, { code, message });
     if (typeof ack === 'function') {
@@ -317,6 +349,9 @@ function createRoomSync({ io, mediaScanner, hlsManager, getHostToken }) {
           assignedRole = 'host';
           isHost = true;
         } else {
+          logger?.warn('room', 'Tentativa de entrada como Host com token inválido; rebaixado para Convidado.', {
+            socketId: socket.id
+          });
           socket.emit(SOCKET_EVENTS.HOST_ERROR, {
             code: 'INVALID_HOST_TOKEN',
             message: 'Token de Host inválido. Conexão restrita ao modo Convidado.'
@@ -333,10 +368,16 @@ function createRoomSync({ io, mediaScanner, hlsManager, getHostToken }) {
       socket.data.displayName = displayName;
 
       const publicState = getPublicState();
+      logger?.info('room', `${assignedRole === 'host' ? 'Host' : 'Convidado'} entrou na sala (${displayName})`, {
+        role: assignedRole,
+        socketId: socket.id,
+        hostConnected: publicState.hostConnected,
+        guestConnected: publicState.guestConnected
+      });
       emitRoomState();
 
       if (typeof ack === 'function') {
-        ack({ ok: true, role: assignedRole, state: publicState });
+        ack({ ok: true, role: assignedRole, socketId: socket.id, state: publicState });
       }
     });
 
@@ -353,10 +394,17 @@ function createRoomSync({ io, mediaScanner, hlsManager, getHostToken }) {
 
       try {
         await handleHostCommand(payload);
+        logger?.info('room', `Comando do Host: ${payload && payload.action}`, {
+          action: payload && payload.action,
+          currentTime: payload && payload.currentTime,
+          audioIndex: payload && payload.audioIndex,
+          subtitleId: payload && payload.subtitleId
+        });
         if (typeof ack === 'function') {
           ack({ ok: true, state: getPublicState() });
         }
       } catch (err) {
+        logger?.error('room', `Erro no comando do Host (${payload && payload.action}): ${err.message}`);
         socket.emit(SOCKET_EVENTS.HOST_ERROR, {
           code: 'COMMAND_FAILED',
           message: err.message || 'Falha ao executar comando do Host.'
@@ -389,17 +437,114 @@ function createRoomSync({ io, mediaScanner, hlsManager, getHostToken }) {
 
     socket.on(SOCKET_EVENTS.WEBRTC_SIGNAL, (payload = {}) => {
       if (!socket.data || !socket.data.joined) return;
-      if (!allowWebrtc(socket.id)) return;
-      if (!payload || typeof payload !== 'object' || !payload.type) return;
-      socket.broadcast.emit(SOCKET_EVENTS.WEBRTC_SIGNAL, {
+      if (!allowWebrtc(socket.id)) {
+        logger?.warn('webrtc', 'Limite de sinalização WebRTC excedido para socket.', {
+          role: socket.data.role,
+          socketId: socket.id
+        });
+        return;
+      }
+      if (!payload || typeof payload !== 'object' || typeof payload.type !== 'string' || !payload.type) {
+        return;
+      }
+
+      const senderRole = socket.data.role || 'guest';
+      const outSignal = {
         type: payload.type,
         payload: payload.payload,
-        fromRole: socket.data.role || 'guest'
-      });
+        fromRole: senderRole,
+        fromSocketId: socket.id
+      };
+
+      const targetSocketId =
+        typeof payload.targetSocketId === 'string' && payload.targetSocketId.trim()
+          ? payload.targetSocketId.trim()
+          : null;
+
+      let delivered = 0;
+      if (targetSocketId) {
+        const targetSock = io.sockets.sockets.get(targetSocketId);
+        if (targetSock && targetSock.id !== socket.id && targetSock.data && targetSock.data.joined) {
+          targetSock.emit(SOCKET_EVENTS.WEBRTC_SIGNAL, outSignal);
+          delivered = 1;
+        }
+      } else {
+        for (const [, other] of io.sockets.sockets) {
+          if (other.id === socket.id) continue;
+          if (!other.data || !other.data.joined) continue;
+          if (other.data.role === senderRole) continue;
+          other.emit(SOCKET_EVENTS.WEBRTC_SIGNAL, outSignal);
+          delivered += 1;
+        }
+      }
+
+      if (payload.type === 'candidate') {
+        const candType = extractCandidateType(payload.payload);
+        if (candType) {
+          let set = seenCandidateTypes.get(socket.id);
+          if (!set) {
+            set = new Set();
+            seenCandidateTypes.set(socket.id, set);
+          }
+          if (!set.has(candType)) {
+            set.add(candType);
+            logger?.info(
+              'webrtc',
+              `${senderRole === 'host' ? 'Host' : 'Convidado'} descobriu candidato ICE tipo "${candType}"`,
+              { fromRole: senderRole, fromSocketId: socket.id, candidateType: candType, delivered }
+            );
+          }
+        }
+      } else if (payload.type === 'offer' || payload.type === 'answer' || payload.type === 'request-ice-restart') {
+        if (payload.type === 'offer') {
+          seenCandidateTypes.delete(socket.id);
+        }
+        logger?.info(
+          'webrtc',
+          `Sinal WebRTC "${payload.type}" (${senderRole} → ${delivered} destinatário(s))`,
+          { fromRole: senderRole, fromSocketId: socket.id, targetSocketId, delivered }
+        );
+      } else if (payload.type === 'call-state' && payload.payload) {
+        logger?.info(
+          'webrtc',
+          `Estado de chamada (${senderRole}): mic=${Boolean(payload.payload.micActive)}, cam=${Boolean(payload.payload.camActive)}`,
+          { fromRole: senderRole, fromSocketId: socket.id, delivered }
+        );
+      }
     });
 
-    socket.on('disconnect', () => {
+    socket.on(SOCKET_EVENTS.WEBRTC_TELEMETRY, (payload = {}) => {
+      if (!socket.data || !socket.data.joined) return;
+      if (!allowTelemetry(socket.id)) return;
+      if (!payload || typeof payload !== 'object' || typeof payload.event !== 'string') return;
+
+      const senderRole = socket.data.role || 'guest';
+      const senderLabel = `${senderRole === 'host' ? 'Host' : 'Convidado'} (${socket.data.displayName || senderRole})`;
+      const level = payload.level === 'error' || payload.level === 'warn' ? payload.level : 'info';
+      const detail = typeof payload.detail === 'string' && payload.detail.trim()
+        ? payload.detail.trim()
+        : payload.event;
+      const meta = Object.assign(
+        {
+          fromRole: senderRole,
+          fromSocketId: socket.id,
+          event: String(payload.event).slice(0, 48)
+        },
+        payload.meta && typeof payload.meta === 'object' ? payload.meta : {}
+      );
+      logger?.log(level, 'webrtc', `[${senderLabel}] ${detail}`, meta);
+    });
+
+    socket.on('disconnect', (reason) => {
+      allowWebrtc.delete(socket.id);
+      allowTelemetry.delete(socket.id);
+      seenCandidateTypes.delete(socket.id);
       if (socket.data && socket.data.joined) {
+        logger?.info(
+          'room',
+          `${socket.data.role === 'host' ? 'Host' : 'Convidado'} desconectou (${socket.data.displayName})`,
+          { role: socket.data.role, socketId: socket.id, reason: String(reason || 'unknown') }
+        );
         emitRoomState();
       }
     });
@@ -409,7 +554,10 @@ function createRoomSync({ io, mediaScanner, hlsManager, getHostToken }) {
     getPublicState,
     selectMovie,
     onSubtitleUploaded,
-    emitRoomState
+    emitRoomState,
+    dispose: () => {
+      unsubscribeLogger();
+    }
   };
 }
 

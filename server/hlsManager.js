@@ -18,7 +18,7 @@ function safeRemoveDir(dirPath) {
   }
 }
 
-function createHlsManager({ rootDir, ffmpegPath, hlsBasePath = '/hls' }) {
+function createHlsManager({ rootDir, ffmpegPath, hlsBasePath = '/hls', logger }) {
   const resolvedRoot = path.resolve(rootDir);
   const hlsRootDir = path.join(resolvedRoot, 'temp', 'hls');
   fs.mkdirSync(hlsRootDir, { recursive: true });
@@ -175,7 +175,15 @@ function createHlsManager({ rootDir, ffmpegPath, hlsBasePath = '/hls' }) {
       path.join(sessionDir, 'playlist.m3u8')
     );
 
-    return { args, triedNvenc: !canCopyVideo && !useLibx264Fallback && !nvencBroken };
+    return {
+      args,
+      triedNvenc: !canCopyVideo && !useLibx264Fallback && !nvencBroken,
+      videoEncoder: canCopyVideo
+        ? 'copy'
+        : !useLibx264Fallback && !nvencBroken
+          ? 'h264_nvenc'
+          : 'libx264'
+    };
   }
 
   function hasReadySegment(sessionDir) {
@@ -207,12 +215,19 @@ function createHlsManager({ rootDir, ffmpegPath, hlsBasePath = '/hls' }) {
 
   async function spawnHlsProcess({ movie, baseOffset, audioIndex, sessionDir, useLibx264Fallback }) {
     fs.mkdirSync(sessionDir, { recursive: true });
-    const { args, triedNvenc } = buildFfmpegArgs({
+    const { args, triedNvenc, videoEncoder } = buildFfmpegArgs({
       movie,
       baseOffset,
       audioIndex,
       sessionDir,
       useLibx264Fallback
+    });
+
+    logger?.info('hls', `Iniciando FFmpeg HLS (${videoEncoder})`, {
+      movie: movie.title || movie.filename,
+      baseOffset,
+      audioIndex,
+      encoder: videoEncoder
     });
 
     const stderrChunks = [];
@@ -272,6 +287,10 @@ function createHlsManager({ rootDir, ffmpegPath, hlsBasePath = '/hls' }) {
         const stderrText = stderrChunks.join('');
         if (triedNvenc) {
           nvencBroken = true;
+          logger?.warn('hls', 'NVENC falhou; alternando para libx264 (CPU).', {
+            movie: movie.title || movie.filename,
+            exitCode: sessionHandle.exitCode
+          });
           safeRemoveDir(sessionDir);
           fs.mkdirSync(sessionDir, { recursive: true });
           return spawnHlsProcess({
@@ -285,7 +304,9 @@ function createHlsManager({ rootDir, ffmpegPath, hlsBasePath = '/hls' }) {
         if (sessionHandle.exitCode === 0 && fs.existsSync(path.join(sessionDir, 'playlist.m3u8'))) {
           return sessionHandle;
         }
-        throw new Error(`FFmpeg falhou ao gerar HLS (código ${sessionHandle.exitCode}): ${stderrText.slice(-500)}`);
+        const errMsg = `FFmpeg falhou ao gerar HLS (código ${sessionHandle.exitCode}): ${stderrText.slice(-500)}`;
+        logger?.error('hls', errMsg, { movie: movie.title || movie.filename });
+        throw new Error(errMsg);
       }
       await sleep(80);
     }

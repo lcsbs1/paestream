@@ -140,7 +140,7 @@ async function renderQrCode(url) {
   }
 }
 
-function createTunnelManager({ rootDir, port, enabled = true, createHostPairingCode } = {}) {
+function createTunnelManager({ rootDir, port, enabled = true, createHostPairingCode, logger } = {}) {
   const resolvedRoot = path.resolve(rootDir);
   const lanIp = getLanIpAddress();
   const lanUrl = `http://${lanIp}:${port}`;
@@ -184,6 +184,7 @@ function createTunnelManager({ rootDir, port, enabled = true, createHostPairingC
         let binaryPath = findCloudflaredInPath(resolvedRoot);
         if (!binaryPath && process.platform === 'win32') {
           status = 'downloading';
+          logger?.info('tunnel', 'Baixando binário cloudflared para túnel HTTPS...');
           const targetPath = path.join(resolvedRoot, 'bin', 'cloudflared.exe');
           try {
             binaryPath = await downloadCloudflared(targetPath);
@@ -191,17 +192,22 @@ function createTunnelManager({ rootDir, port, enabled = true, createHostPairingC
             if (!stopped) {
               status = 'lan-only';
               console.warn(`[PaeStream] Túnel Cloudflare indisponível (${err.message}). Usando apenas rede local: ${lanUrl}`);
+              logger?.warn('tunnel', `Túnel Cloudflare indisponível: ${err.message}`, { status, lanUrl });
             }
             return;
           }
         }
 
         if (!binaryPath || stopped) {
-          if (!stopped) status = 'lan-only';
+          if (!stopped) {
+            status = 'lan-only';
+            logger?.warn('tunnel', 'cloudflared não encontrado; operando apenas em LAN.', { lanUrl });
+          }
           return;
         }
 
         status = 'connecting';
+        logger?.info('tunnel', 'Conectando túnel HTTPS Cloudflare...');
         childProc = spawn(
           binaryPath,
           ['tunnel', '--url', `http://localhost:${port}`, '--no-autoupdate'],
@@ -220,24 +226,30 @@ function createTunnelManager({ rootDir, port, enabled = true, createHostPairingC
             await refreshQrCodes();
             console.log(`\n🌐 [PaeStream] Túnel HTTPS ativo para Convidado: ${publicUrl}`);
             console.log(`📱 [PaeStream] Host Mobile URL: ${getHostMobileUrl()}\n`);
+            logger?.info('tunnel', `Túnel HTTPS Cloudflare online: ${publicUrl}`, { status });
           }
         };
 
         if (childProc.stdout) childProc.stdout.on('data', handleOutput);
         if (childProc.stderr) childProc.stderr.on('data', handleOutput);
 
-        childProc.on('exit', () => {
+        childProc.on('exit', (code) => {
           childProc = null;
           if (!stopped && !publicUrl) {
             status = 'lan-only';
+            logger?.warn('tunnel', `cloudflared encerrou antes de abrir URL pública (code=${code}).`, { status });
           } else if (!stopped && publicUrl) {
             status = 'disconnected';
+            logger?.error('tunnel', `Túnel Cloudflare desconectado (code=${code}).`, { status });
           }
         });
 
-        childProc.on('error', () => {
+        childProc.on('error', (err) => {
           childProc = null;
-          if (!stopped) status = 'lan-only';
+          if (!stopped) {
+            status = 'lan-only';
+            logger?.error('tunnel', `Erro no processo cloudflared: ${err.message}`, { status });
+          }
         });
       } catch {
         if (!stopped) status = 'lan-only';
